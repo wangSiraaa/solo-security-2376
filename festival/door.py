@@ -55,6 +55,7 @@ class ScanRecord:
     reason: str
     seat: int | None = None
     sig: dict | None = None
+    credential_id: str | None = None
 
 
 class DoorTerminal:
@@ -74,18 +75,40 @@ class DoorTerminal:
         self._next_seat = 1
         # Permanent replay guard: a stub admitted once can never take a new seat.
         self._admitted: dict[tuple[str, int], int] = {}  # (ticket_id, index) -> seat
+        # Relay credentials (walk-up passes minted by an authorised gate) get
+        # their own single-use guard, keyed by their credential id.
+        self._admitted_creds: set[str] = set()
         # Currently inside (entered, not yet exited), keyed the same way.
         self._inside: set[tuple[str, int]] = set()
         self._seat_owner: dict[int, tuple[str, int]] = {}
 
     def seed_history(self, entries: list[dict]) -> None:
-        """Load earlier admission records for this screening (offline copy)."""
+        """Load earlier admission records for this screening (offline copy).
+
+        The records join this terminal's own scan log so the verified entry
+        history stays *queryable* after a shift change; the replay guard and the
+        seat maps are rebuilt from the accepted entries only.
+        """
         for e in entries:
+            self._seq = max(self._seq, e.get("seq", 0))
+            self.log.append(ScanRecord(
+                seq=e["seq"],
+                kind=e["kind"],
+                ticket_id=e.get("ticket_id"),
+                index=e.get("index"),
+                accepted=e["accepted"],
+                reason=e.get("reason", ""),
+                seat=e.get("seat"),
+                sig=e.get("sig"),
+                credential_id=e.get("credential_id"),
+            ))
             if e.get("kind") == "entry" and e.get("accepted") and e.get("ticket_id") is not None:
                 key = (e["ticket_id"], e["index"])
                 self._admitted[key] = e["seat"]
                 self._seat_owner[e["seat"]] = key
                 self._next_seat = max(self._next_seat, e["seat"] + 1)
+                if e.get("credential_id") is not None:
+                    self._admitted_creds.add(e["credential_id"])
 
     # -- core verification ---------------------------------------------- #
     def _verify_stub(self, presentation: dict, nonce: str) -> tuple[bool, str, Stub | None]:
@@ -239,12 +262,122 @@ class DoorTerminal:
     def inside_count(self) -> int:
         return len(self._inside)
 
-    def history(self) -> list[dict]:
+    def history(self) ->list[dict]:
         return [
             {"seq": r.seq, "kind": r.kind, "ticket_id": r.ticket_id, "index": r.index,
-             "accepted": r.accepted, "reason": r.reason, "seat": r.seat}
+             "accepted": r.accepted, "reason": r.reason, "seat": r.seat,
+             "credential_id": r.credential_id}
             for r in self.log
         ]
+
+    # -- shift handover -------------------------------------------------- #
+    def handover_record(self, handover_id: str) -> dict:
+        """Build the minimal handable history: successful entries only.
+
+        Failed scans stay on this terminal's local log but never cross the
+        handover boundary, so the replacement receives exactly the seat state it
+        must continue to enforce.
+        """
+        entries = [
+            {
+                "seq": r.seq,
+                "kind": r.kind,
+                "ticket_id": r.ticket_id,
+                "index": r.index,
+                "accepted": True,
+                "reason": r.reason,
+                "seat": r.seat,
+                "credential_id": r.credential_id,
+            }
+            for r in self.log
+            if r.kind == "entry" and r.accepted and r.ticket_id is not None
+        ]
+        return {
+            "handover_id": handover_id,
+            "program_id": self.view.program_id,
+            "program_fingerprint": self.view.program_fingerprint,
+            "index": self.view.index,
+            "day": self.view.day.isoformat(),
+            "tier": self.view.tier,
+            "from_terminal": self.terminal_id,
+            "next_seat": self._next_seat,
+            "entry_count": len(entries),
+            "entries": entries,
+        }
+
+    def receive_handover(self, record: dict, verify=None) -> dict:
+        """Take over a screening from another offline terminal.
+
+        ``verify`` optionally validates the handover envelope (the device
+        management service's signature).  The embedded entries are the same
+        dict shape :meth:`seed_history` consumes.
+        """
+        if verify is not None:
+            verify(record)
+        if record["program_id"] != self.view.program_id \
+                or record["index"] != self.view.index \
+                or record["day"] != self.view.day.isoformat() \
+                or record["tier"] != self.view.tier:
+            raise ValueError("handover record is for a different screening")
+        self.seed_history(record["entries"])
+        return {
+            "terminal_id": self.terminal_id,
+            "handover_id": record["handover_id"],
+            "restored_entries": len(record["entries"]),
+            "admitted_count": self.admitted_count(),
+            "next_seat": self._next_seat,
+        }
+
+    def admit_relay_credential(self, credential: dict, verify_credential, nonce: str) -> dict:
+        """Admit a walk-up pass minted by an authorised gate of this screening."""
+        self._seq += 1
+        try:
+            cred_id = verify_credential(credential, self.view, nonce)
+        except ValueError as exc:
+            self.log.append(ScanRecord(self._seq, "entry", None, None, False, str(exc),
+                                       credential_id=credential.get("credential_id")))
+            return {"accepted": False, "reason": str(exc)}
+
+        if cred_id in self._admitted_creds:
+            reason = "relay credential already admitted"
+            self.log.append(ScanRecord(self._seq, "entry", None, None, False, reason,
+                                       credential_id=cred_id))
+            return {"accepted": False, "reason": reason, "credential_id": cred_id}
+
+        seat = self._next_seat
+        self._admitted_creds.add(cred_id)
+        self._next_seat = seat + 1
+        self.log.append(ScanRecord(self._seq, "entry", None, None, True, "admitted",
+                                   seat, credential_id=cred_id))
+        return {
+            "accepted": True,
+            "seat": seat,
+            "credential_id": cred_id,
+            "receipt": {
+                "terminal_id": self.terminal_id,
+                "program_id": self.view.program_id,
+                "credential_id": cred_id,
+                "seat": seat,
+                "seq": self._seq,
+            },
+        }
+
+    # -- relay issuance and takeover ------------------------------------- #
+    def issue_relay_credential(self, credential_service, nonce: str, now: str) -> dict:
+        """Ask the credential service to mint a walk-up pass at this gate.
+
+        The gate itself cannot mint: the device service must confirm this
+        terminal still holds a current capability for the screening.  A retired
+        or unprovisioned gate gets a refusal and produces no credential.
+        """
+        credential = credential_service.issue(self, nonce=nonce, now=now)
+        return credential.to_signed()
+
+    def take_over(self, confirmation: dict, devices) -> dict:
+        """Relief terminal: verify the swap envelope and load the handed history."""
+        body = devices.verify_handover_confirmation(confirmation)
+        donor_record = body["donor_record"]
+        return self.receive_handover(donor_record)
 
     def receipt_valid(self, receipt: dict, domain: str) -> bool:
         body = {k: v for k, v in receipt.items() if k != "sig"}

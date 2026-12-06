@@ -8,6 +8,7 @@ Everything runs offline, in pure standard-library Python 3.11+.
 
 ```bash
 python3 -m festival.story assertion     # or: preissue
+python3 -m festival.relay_demo pregranted  # or: relay-open
 python3 -m unittest discover -s tests -v
 ```
 
@@ -81,10 +82,60 @@ festival/
   door.py        offline replay-safe terminal, entry/exit receipts
   paths.py       the path choice + per-show feasibility planner
   audit.py       "what did each party keep, and can it be joined?"
+  relay.py       device lifecycle, rotation auth, capability certs, relay
+                 credential service and the single-swap handover
+  relay_story.py the shift-change narrative under both relief modes
+  relay_demo.py  printable offline walkthrough of the handover
   story.py       the full narrative, parametrised by path
 tests/
   test_festival.py   60 tests, story run under both paths + unit tests
+  test_relay.py      40 tests for handover, issuance cutoff and retirement
 ```
+
+## Shift handover, relay issuance and gate retirement
+
+The offline gates change hands once per screening window.  The rules and their
+implementation live in `festival/relay.py`, with the end-to-end narrative in
+`festival/relay_story.py`:
+
+* **Minimal handable history.** `DoorTerminal.handover_record()` exports only
+  the *successful* entry scans (ticket id, stub index, seat, seq and any relay
+  credential id).  Failed scans stay on the donor's local log, so changing the
+  business history changes exactly the handover scope — demonstrated for 1/3/0
+  successful entries by `run_history_scope_variation()`.  The relief terminal
+  reloads both the queryable log and the permanent replay/seat maps via
+  `receive_handover()` (this also fixed the seed-only bug: a seeded history is
+  now visible through `history()`, not just counted in `admitted_count()`).
+* **Three independent roles.** The gate verifies and (while authorised) mints
+  walk-up passes; the `DeviceManagementService` owns the device lifecycle
+  (`stock → active → retired`), the signed rotation authorization and the
+  capability certificates that open one screening's issuance entry; the
+  `AdmissionCredentialService` is the only issuance path and refuses any device
+  that is retired, unprovisioned or outside its capability window.
+* **One ordered, single-swap authorization.** A `RotationAuthorization` names
+  exactly one relief device for `(program, screening, day)`, carries an ordered
+  generation and a validity window, and the service accepts one handover
+  confirmation per window — a second swap is refused even before signatures are
+  re-checked.
+* **Two ways to open the relief entry.** In `pregranted` mode the issuer signs
+  a **short-lived, single-screening, generation-ordered** capability ahead of
+  time, so the relief gate can mint its first pass while fully offline; in
+  `relay-open` mode the gate holds no capability and issuance is opened only by
+  the handover confirmation (an early application is refused).  Both modes
+  retire the donor at confirmation.
+* **Cutoff and continued validity.** Retirement records a `retired_at` cutoff
+  in the offline registry.  The donor's later applications are refused by the
+  credential service, and a donor that keeps its key and self-signs a late pass
+  is rejected at verification by the cutoff — while every pass it minted *before*
+  the cutoff still verifies, because its certificate is never deleted.
+* **Statuses after the swap.** The original ticket's already-consumed stub is
+  refused as a replay without taking another seat; the donor's pre-cutoff pass
+  verifies; the next visitor receives a fresh pass from the relief gate; each
+  relay credential is itself single-use.
+
+All device, ticket, certificate and credential identifiers in the relay story
+are synthetic (`gate-synth-A1`, `batch-synth-A1-0001`,
+`devmgmt-synth-M1-cert-000001`, …) and the whole flow needs no network.
 
 ## Note on the cryptography
 

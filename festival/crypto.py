@@ -187,6 +187,10 @@ DOMAIN = {
     "stub_binding": "festival/stub-binding/v1",
     "ticket_bundle": "festival/ticket-bundle/v1",
     "stub": "festival/admission-stub/v1",
+    "rotation_auth": "festival/rotation-authorization/v1",
+    "capability_cert": "festival/issuing-capability/v1",
+    "relay_credential": "festival/relay-admission-credential/v1",
+    "handover_record": "festival/handover-record/v1",
 }
 
 
